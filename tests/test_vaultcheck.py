@@ -75,3 +75,11 @@ def test_unlogged_changes_sorted_and_capped(seeded):
     assert [(c["date"], c["project"]) for c in out] == [("2026-11-27", "ALPHA"), ("2026-11-28", "ALPHA"),
                                                         ("2026-11-28", "베타")]
     assert len(out[2]["paths"]) == 5 and out[2]["more"] == 2 and out[1]["paths"] == ["01_Projects/알파/a.md"]
+
+
+def test_unlogged_changes_treats_span_days_as_logged(seeded):
+    w = create_work(seeded, "제안서", "ALPHA")
+    log_session(seeded, "session_A", "x", work_id=w)                     # 11/24
+    seeded.works[w]["log"][0]["since"] = "2026-11-18"
+    changes = [("2026-11-20", "01_Projects/알파/a.md"), ("2026-11-15", "01_Projects/알파/b.md")]
+    assert [c["date"] for c in unlogged_changes(seeded, changes)] == ["2026-11-15"]

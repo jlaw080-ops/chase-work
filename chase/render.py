@@ -128,7 +128,8 @@ def history_md(store, work_id: str) -> str:
     log = sorted(w["log"], key=lambda e: e["date"])
     for i, e in enumerate(log):
         who = f"「{_one(e['session_title'])}」" if e.get("session_id") else "(직접 기록)"
-        out.append(f"- {e['date']} {who} {_one(e['summary'])}")
+        when = f"{e['since']} ~ {e['date']}" if e.get("since") else e["date"]
+        out.append(f"- {when} {who} {_one(e['summary'])}")
         is_last_of_day = i + 1 == len(log) or log[i + 1]["date"] != e["date"]
         if is_last_of_day and e["date"] in gap_after:
             out.append(f"- … {gap_after[e['date']]}일 공백 …")
@@ -156,7 +157,8 @@ def history_md(store, work_id: str) -> str:
         out += ["", "### 연결된 세션"]
         for sid in sids:
             s = store.sessions.get(sid, {})
-            days = [e["date"] for e in log if e.get("session_id") == sid]
+            mine = [e for e in log if e.get("session_id") == sid]
+            days = [min(e.get("since") or e["date"] for e in mine), max(e["date"] for e in mine)]
             title = _one(s.get("title")) or _one(next(e["session_title"] for e in log if e.get("session_id") == sid))
             out.append(f"- 「{title}」 {s.get('device', '')} · {days[0]} ~ {days[-1]} · {SESSION_URL}{sid}")
     return "\n".join(out) + "\n"
@@ -223,9 +225,11 @@ def period_md(store, date_from: str, date_to: str, show_hidden: bool = False) ->
         if w["project"] in hidden:
             continue
         for e in w["log"]:
-            if date_from <= e["date"] <= date_to:
+            if (e.get("since") or e["date"]) <= date_to and e["date"] >= date_from:
                 who = f" 「{_one(e['session_title'])}」" if e.get("session_id") else " (직접 기록)"
-                rows.append((e["date"], w["project"], f"{_one(w['title'])} ({w['id']}) — {_one(e['summary'])}{who}"))
+                span = f" (기간: {e['since']} ~ {e['date']})" if e.get("since") else ""
+                rows.append((min(e["date"], date_to), w["project"],
+                             f"{_one(w['title'])} ({w['id']}) — {_one(e['summary'])}{who}{span}"))
     for o in store.oneoffs:
         if o["project"] not in hidden and date_from <= o["date"] <= date_to:
             rows.append((o["date"], o["project"], f"(단발) {_one(o['title'])} — {_one(o['summary'])}"))

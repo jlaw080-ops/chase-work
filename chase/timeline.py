@@ -11,9 +11,20 @@ def _days(work: dict) -> list[str]:
     return sorted({e["date"] for e in work.get("log", [])})
 
 
+def _spans(work: dict) -> list[tuple[str, str]]:
+    """기록마다 (첫날, 끝날). 여러 날에 걸친 기록은 since가 첫날이다. 겹치는 것은 이어 붙인다."""
+    merged: list[list[str]] = []
+    for first, last in sorted((e.get("since") or e["date"], e["date"]) for e in work.get("log", [])):
+        if merged and first <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], last)
+        else:
+            merged.append([first, last])
+    return [(a, b) for a, b in merged]
+
+
 def started(work: dict) -> str | None:
-    days = _days(work)
-    return days[0] if days else None
+    spans = _spans(work)
+    return spans[0][0] if spans else None
 
 
 def last_activity(work: dict) -> str | None:
@@ -23,9 +34,9 @@ def last_activity(work: dict) -> str | None:
 
 def gaps(work: dict) -> list[dict]:
     """이어지는 두 작업일 사이가 7일 이상 벌어진 구간."""
-    days = _days(work)
+    spans = _spans(work)
     out = []
-    for a, b in zip(days, days[1:]):
+    for (_, a), (b, _) in zip(spans, spans[1:]):
         n = days_between(a, b)
         if n >= GAP_DAYS:
             out.append({"from": a, "to": b, "days": n})

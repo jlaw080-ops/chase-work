@@ -299,3 +299,50 @@ def test_edit_work(seeded):
     assert c["deliverables"] == ["제안서.pdf"] and c["vault_paths"] == ["01_Projects/베타/제안"]
     with pytest.raises(ChaseError):
         edit_work(seeded, w, done_todo="없는 할 일")
+
+
+# ---- 여러 날에 걸친 세션을 처음 볼 때 ----
+def _long_session(seeded):
+    """11/20에 시작해 11/24까지 움직였는데 오늘 처음 본 세션."""
+    seeded.sessions["session_A"]["created_at"] = "2026-11-20T01:00:00Z"
+    return create_work(seeded, "제안서", "ALPHA")
+
+
+def test_first_log_of_multi_day_session_keeps_its_start(seeded):
+    w = _long_session(seeded)
+    log_session(seeded, "session_A", "초안부터 5장까지", work_id=w)
+    assert seeded.works[w]["log"][0]["since"] == "2026-11-20" and seeded.works[w]["log"][0]["date"] == "2026-11-24"
+    log_session(seeded, "session_A", "초안부터 5장까지 (다시 기록)")          # 같은 날 다시 기록해도 시작은 남는다
+    assert len(seeded.works[w]["log"]) == 1 and seeded.works[w]["log"][0]["since"] == "2026-11-20"
+
+
+def test_next_day_log_has_no_span(seeded):
+    w = _long_session(seeded)
+    log_session(seeded, "session_A", "1", work_id=w)
+    seeded.sessions["session_A"]["updated_at"] = "2026-11-25T02:00:00Z"
+    log_session(seeded, "session_A", "2")
+    assert "since" not in seeded.works[w]["log"][1]
+
+
+def test_log_after_missed_days_spans_from_last_collection(seeded):
+    w = _long_session(seeded)
+    log_session(seeded, "session_A", "1", work_id=w)
+    seeded.sessions["session_A"]["updated_at"] = "2026-11-28T02:00:00Z"      # 수집이 며칠 빠진 뒤
+    log_session(seeded, "session_A", "2")
+    assert seeded.works[w]["log"][1]["since"] == "2026-11-24"
+
+
+def test_explicit_date_never_spans(seeded):
+    w = _long_session(seeded)
+    log_session(seeded, "session_A", "x", work_id=w, date="2026-11-22")
+    assert "since" not in seeded.works[w]["log"][0]
+
+
+def test_span_survives_inbox_and_move(seeded):
+    w = _long_session(seeded)
+    i = inbox_classify(seeded, "session_A", guess="", reason="?", summary="x")
+    resolve(seeded, i, accept=True, work_id=w)
+    assert seeded.works[w]["log"][0]["since"] == "2026-11-20"
+    w2 = create_work(seeded, "다른 카드", "ALPHA")
+    move_session(seeded, "session_A", w2)
+    assert seeded.works[w2]["log"][0]["since"] == "2026-11-20"

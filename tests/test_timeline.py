@@ -61,3 +61,13 @@ def test_done_candidates_manual_last_entry_counts(seeded_store_with_two_stalled_
 def test_done_candidates_skip_cards_without_any_record(seeded):
     create_work(seeded, "아직 손도 안 댄 일", "ALPHA", today="2026-11-01")
     assert done_candidates(seeded, "2026-12-13") == []
+
+
+def test_span_entries_set_start_and_fill_gaps():
+    w = work(["2026-11-01", "2026-11-20"])
+    w["log"][1]["since"] = "2026-11-05"                 # 11/05~11/20 사이에 이어서 한 세션
+    assert started(w) == "2026-11-01" and gaps(w) == []
+    w["log"][0]["since"] = "2026-10-20"
+    assert started(w) == "2026-10-20" and last_activity(w) == "2026-11-20"
+    w["log"][1]["since"] = "2026-11-12"
+    assert gaps(w) == [{"from": "2026-11-01", "to": "2026-11-12", "days": 11}]

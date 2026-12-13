@@ -9,7 +9,7 @@ from datetime import date as _date
 
 from .sessions import mark_collected
 from .store import STATUSES, ChaseError
-from .timeutil import kst_date, today_kst
+from .timeutil import days_between, kst_date, today_kst
 
 REL_PAIR = {"선행": "후속", "후속": "선행", "참조": "참조"}
 START_STATUSES = ("할 일", "진행 중")
@@ -34,12 +34,34 @@ def _sort_log(work: dict) -> None:
     work["log"].sort(key=lambda e: e["date"])  # 같은 날짜끼리는 넣은 순서 유지
 
 
-def _put_session_entry(work: dict, session_id: str, title: str, day: str, summary: str) -> None:
+def _span_start(session: dict, day: str) -> str | None:
+    """이 기록이 덮는 기간의 첫날. 하루짜리 기록이면 None.
+
+    처음 보는 세션은 시작한 날부터, 수집이 며칠 빠진 뒤라면 마지막으로 기록한 날부터
+    지금까지 한 일이 한 줄에 묶인다. 그 사실을 감추지 않고 기간으로 적어 둔다.
+    """
+    last = session.get("collected_updated_at")
+    if last:
+        start = kst_date(last)
+        return start if days_between(start, day) >= 2 else None
+    if not session.get("created_at"):
+        return None
+    start = kst_date(session["created_at"])
+    return start if start < day else None
+
+
+def _put_session_entry(work: dict, session_id: str, title: str, day: str, summary: str,
+                       since: str | None = None) -> None:
     entry = {"date": day, "session_id": session_id, "session_title": title, "source": "session", "summary": summary}
     for i, e in enumerate(work["log"]):
         if e.get("session_id") == session_id and e["date"] == day:
+            since = since or e.get("since")     # 같은 날 다시 기록해도 기간의 첫날은 남긴다
+            if since:
+                entry["since"] = since
             work["log"][i] = entry
             return
+    if since:
+        entry["since"] = since
     work["log"].append(entry)
     _sort_log(work)
 
@@ -63,20 +85,22 @@ def _take(store, session_id: str) -> list[dict]:
         mine = [e for e in work["log"] if e.get("session_id") == session_id]
         if mine:
             work["log"] = [e for e in work["log"] if e.get("session_id") != session_id]
-            out += [{"date": e["date"], "summary": e["summary"], "session_title": e["session_title"]} for e in mine]
+            out += [{"date": e["date"], "summary": e["summary"], "session_title": e["session_title"],
+                     "since": e.get("since")} for e in mine]
     out += [{"date": o["date"], "summary": o["summary"], "session_title": o["title"]}
             for o in store.oneoffs if o["session_id"] == session_id]
     store.oneoffs[:] = [o for o in store.oneoffs if o["session_id"] != session_id]
     for item in store.inbox:
         if item["open"] and item["kind"] == "classify" and item["session_id"] == session_id:
-            out += [{"date": e["date"], "summary": e["summary"], "session_title": title} for e in item["entries"]]
+            out += [{"date": e["date"], "summary": e["summary"], "session_title": title,
+                     "since": e.get("since")} for e in item["entries"]]
             _close(item, True)
     return sorted(out, key=lambda e: e["date"])
 
 
 def _attach(store, session: dict, work: dict, entries: list[dict]) -> None:
     for e in entries:
-        _put_session_entry(work, session["id"], e["session_title"], e["date"], e["summary"])
+        _put_session_entry(work, session["id"], e["session_title"], e["date"], e["summary"], e.get("since"))
     session.update(placement="work", work_id=work["id"])
 
 
@@ -197,8 +221,9 @@ def log_session(store, session_id: str, summary: str, work_id: str | None = None
             raise ChaseError(f"'{s['title']}' 세션은 확인 대기 중입니다. inbox-classify로 기록을 더하거나, "
                              "사용자가 확인한 뒤 resolve 하세요.")
     day = _day(date) if date else kst_date(s["updated_at"])
+    since = None if date else _span_start(s, day)
     _attach(store, s, w, _take(store, session_id))
-    _put_session_entry(w, session_id, s["title"], day, summary)
+    _put_session_entry(w, session_id, s["title"], day, summary, since)
     if confirm:
         s["confirmed"] = True
     if w["status"] == "할 일":
@@ -302,16 +327,18 @@ def inbox_classify(store, session_id: str, guess: str, reason: str, summary: str
     if s.get("placement") == "work":
         raise ChaseError(f"'{s['title']}' 세션은 이미 {s['work_id']} 카드에 연결돼 있습니다. `log`로 기록하세요.")
     day = _day(date) if date else kst_date(s["updated_at"])
+    since = None if date else _span_start(s, day)
     item = _open_item(store, "classify", session_id=session_id)
-    entries = {e["date"]: e["summary"] for e in (item["entries"] if item else [])}
+    entries = {e["date"]: dict(e) for e in (item["entries"] if item else [])}
     if s.get("placement") == "oneoff":
-        entries.update({e["date"]: e["summary"] for e in _take(store, session_id)})
-    entries[day] = summary
+        entries.update({e["date"]: {"date": e["date"], "summary": e["summary"]} for e in _take(store, session_id)})
+    since = since or entries.get(day, {}).get("since")
+    entries[day] = {"date": day, "summary": summary, **({"since": since} if since else {})}
     if item is None:
         item = {"id": store.next_id("i"), "kind": "classify", "open": True, "session_id": session_id}
         store.inbox.append(item)
     item.update(guess=(guess or "").strip(), reason=(reason or "").strip(),
-                entries=[{"date": d, "summary": entries[d]} for d in sorted(entries)])
+                entries=[entries[d] for d in sorted(entries)])
     s.update(placement="inbox", work_id=None)
     mark_collected(store, session_id)
     return item["id"]

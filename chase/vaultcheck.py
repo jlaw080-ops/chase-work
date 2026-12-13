@@ -50,7 +50,12 @@ def unlogged_changes(store, changes) -> list[dict]:
     """프로젝트 폴더가 바뀐 날인데, 그 날짜나 하루 전에 그 프로젝트의 작업 기록이 없는 경우."""
     logged: dict[str, set[str]] = {}
     for w in store.works.values():
-        logged.setdefault(w["project"], set()).update(e["date"] for e in w["log"])
+        days = logged.setdefault(w["project"], set())
+        for e in w["log"]:      # 여러 날에 걸친 기록은 그 사이의 날도 기록이 있는 것으로 본다
+            d = date.fromisoformat(e.get("since") or e["date"])
+            while d.isoformat() <= e["date"]:
+                days.add(d.isoformat())
+                d += timedelta(days=1)
     for o in store.oneoffs:
         logged.setdefault(o["project"], set()).add(o["date"])
     found: dict[tuple[str, str], list[str]] = {}

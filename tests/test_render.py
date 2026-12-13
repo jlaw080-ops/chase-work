@@ -96,3 +96,11 @@ def test_titles_cannot_break_lines(rendered_store):
     rendered_store.sessions["session_D"]["title"] = "첫 줄\n## 가짜 제목"
     assert "\n## 가짜 제목" not in pending_md(rendered_store)
     assert "\n## 가짜 제목" not in board_md(rendered_store, "2026-12-13")
+
+
+def test_span_entry_shows_range_in_history_and_period(rendered_store):
+    rendered_store.works["w0002"]["log"][0]["since"] = "2026-11-15"
+    assert "- 2026-11-15 ~ 2026-11-20 「다른 세션」 자료 검토" in history_md(rendered_store, "w0002")
+    assert "사전 검토 (w0002) · 시작 2026-11-15 · 마지막 2026-11-20" in status_md(rendered_store, "2026-12-13", RUN)
+    assert "자료 검토" in period_md(rendered_store, "2026-11-16", "2026-11-17")
+    assert "자료 검토" not in period_md(rendered_store, "2026-11-10", "2026-11-14")
