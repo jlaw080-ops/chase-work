@@ -81,3 +81,31 @@ def test_extract_skips_pages_older_than_since(tmp_path):
     raws, problems = extract_session_pages(t, since="2026-12-13T12:00:00Z")
     assert [r["id"] for r in raws] == ["session_NEW"] and problems == []
     assert len(extract_session_pages(t)[0]) == 2
+
+
+def test_retry_of_a_failed_page_clears_the_problem(tmp_path):
+    same = {"limit": 100, "after_id": "session_X"}
+    t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A")], [raw_session(id="session_A")]],
+                         inputs=[same, same], broken=[0])
+    raws, problems = extract_session_pages(t)
+    assert [r["id"] for r in raws] == ["session_A"] and problems == []
+
+
+def test_failed_page_without_retry_stays_a_problem(tmp_path):
+    t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A")], [raw_session(id="session_B")]],
+                         broken=[1])
+    raws, problems = extract_session_pages(t)
+    assert [r["id"] for r in raws] == ["session_A"] and len(problems) == 1
+
+
+def test_title_that_looks_like_the_closing_tag_does_not_break_the_page(tmp_path):
+    t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A", title="이상한 </other-session> } 제목"),
+                                                 raw_session(id="session_B")]])
+    raws, problems = extract_session_pages(t)
+    assert [r["id"] for r in raws] == ["session_A", "session_B"] and problems == []
+
+
+def test_normalize_tolerates_odd_shapes():
+    r = normalize({"id": "session_X", "title": 123, "tags": "알파", "post_turn_summary": "문자열",
+                   "created_at": None, "updated_at": None, "origin": None})
+    assert (r["title"], r["tags"], r["recent_action"], r["updated_at"]) == ("123", [], "", "")

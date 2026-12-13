@@ -102,3 +102,70 @@ def test_module_entry_point(tmp_path):
     r = subprocess.run([sys.executable, "-m", "chase", "works"], cwd=root, capture_output=True, text=True,
                        env={**__import__("os").environ, "PYTHONPATH": str(repo)})
     assert r.returncode == 0 and "없습니다" in r.stdout
+
+
+def test_finish_twice_keeps_the_run_record(tmp_path, capsys):
+    """마무리 → 남은 세션 처리 → 다시 마무리. 두 번째 마무리가 앞의 숫자와 볼트 대조를 잃으면 안 된다."""
+    root = tmp_path / "repo"
+    seed_projects(root)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    subprocess.run(["git", "-C", str(vault), "init", "-q"], check=True)
+    (vault / "README.md").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(vault), "-c", "user.name=시험", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "-m", "c"], check=True)
+    t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A"), raw_session(id="session_B")]])
+
+    def run(*a):
+        return main(["--today", "2026-11-26", *a], root=root)
+    run("ingest", "--transcript", str(t))
+    run("new-work", "--title", "제안서 작성", "--project", "ALPHA", "--session", "session_A", "--summary", "초안")
+    run("vault-check", "--vault", str(vault))
+    assert run("finish-run") == 2
+    assert run("oneoff", "session_B", "--project", "ALPHA", "--summary", "조회") == 0
+    assert run("finish-run") == 0
+    rec = json.loads((root / "data" / "runs" / "2026-11-26.json").read_text(encoding="utf-8"))
+    assert (rec["new_logs"], rec["unread"], rec["vault_checked"]) == (2, 0, True)
+    assert not (root / "data" / "runs" / "_current.json").exists()
+
+
+def test_unread_page_is_loud_and_blocks_full_scan_mark(tmp_path, capsys):
+    root = tmp_path / "repo"
+    seed_projects(root)
+    t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A")], [raw_session(id="session_B")]], broken=[1])
+
+    def run(*a):
+        return main(["--today", "2026-11-26", *a], root=root)
+    assert run("ingest", "--transcript", str(t)) == 2
+    run("oneoff", "session_A", "--project", "ALPHA", "--summary", "조회")
+    capsys.readouterr()
+    assert run("finish-run", "--scan", "full") == 2
+    assert "읽지 못한 페이지 1" in capsys.readouterr().out
+    assert "읽지 못한 페이지 1" in (root / "STATUS.md").read_text(encoding="utf-8")
+    assert json.loads((root / "data" / "meta.json").read_text(encoding="utf-8"))["last_full_scan"] is None
+    t2 = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A")], [raw_session(id="session_B")],
+                                                  [raw_session(id="session_B")]],
+                          inputs=[{"limit": 100}, {"limit": 100, "after_id": "p1"}, {"limit": 100, "after_id": "p1"}],
+                          broken=[1])
+    assert run("ingest", "--transcript", str(t2)) == 0            # 다시 불러 성공하면 문제가 풀린다
+    run("oneoff", "session_B", "--project", "ALPHA", "--summary", "조회")
+    assert run("finish-run", "--scan", "full") == 0
+    assert json.loads((root / "data" / "meta.json").read_text(encoding="utf-8"))["last_full_scan"] == "2026-11-26"
+
+
+def test_idle_session_that_resumes_shows_a_gap_not_a_span(tmp_path, capsys):
+    root = tmp_path / "repo"
+    seed_projects(root)
+    day1 = write_transcript(tmp_path / "1.jsonl", [[raw_session(id="session_A")]])                      # 11/24
+    day2 = write_transcript(tmp_path / "2.jsonl", [[raw_session(id="session_A", updated_at="2026-12-10T02:00:00Z")]])
+    main(["--today", "2026-11-25", "ingest", "--transcript", str(day1)], root=root)
+    main(["--today", "2026-11-25", "new-work", "--title", "제안서 작성", "--project", "ALPHA",
+          "--session", "session_A", "--summary", "1일차"], root=root)
+    assert main(["--today", "2026-11-25", "finish-run"], root=root) == 0
+    main(["--today", "2026-12-11", "ingest", "--transcript", str(day2)], root=root)
+    main(["--today", "2026-12-11", "log", "session_A", "--summary", "다시 시작"], root=root)
+    capsys.readouterr()
+    main(["--today", "2026-12-11", "history", "w0001"], root=root)
+    out = capsys.readouterr().out
+    assert "16일 공백" in out and "- 2026-12-10 「시험 세션」 다시 시작" in out

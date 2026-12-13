@@ -20,7 +20,9 @@ def _ts(iso: str) -> datetime:
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
-def upsert(store, records: list[dict], now_iso: str) -> dict:
+def upsert(store, records: list[dict], now_iso: str, last_run_at: str | None = None) -> dict:
+    """last_run_at은 직전에 끝난 수집의 시각이다. 다 기록해 둔 세션이 다시 움직인 것을 처음 볼 때,
+    "그 수집 때까지는 조용했다"는 사실을 quiet_until에 적어 둔다(기록의 기간 계산에 쓴다)."""
     new = changed = 0
     for rec in records:
         cur = store.sessions.get(rec["id"])
@@ -33,6 +35,9 @@ def upsert(store, records: list[dict], now_iso: str) -> dict:
         if _ts(rec["updated_at"]) < _ts(cur["updated_at"]):
             continue  # 더 오래된 페이지가 뒤늦게 온 경우
         if any(cur.get(k) != rec[k] for k in LISTED_FIELDS):
+            caught_up = cur.get("collected_updated_at") == cur.get("updated_at")
+            if caught_up and last_run_at and rec["updated_at"] != cur.get("updated_at"):
+                cur["quiet_until"] = last_run_at
             cur.update({k: rec[k] for k in LISTED_FIELDS})
             changed += 1
     return {"new": new, "changed": changed}
@@ -48,6 +53,7 @@ def pending(store) -> list[dict]:
 def mark_collected(store, session_id: str) -> None:
     s = store.session(session_id)
     s["collected_updated_at"] = s["updated_at"]
+    s.pop("quiet_until", None)
 
 
 def board(store, today: str) -> dict[str, list[dict]]:

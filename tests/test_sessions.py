@@ -67,3 +67,16 @@ def test_scan_plan(store):
     store.meta["last_full_scan"] = "2026-11-22"
     assert scan_plan(store, "2026-11-26") == {"mode": "recent", "recent_days": 60}
     assert scan_plan(store, "2026-11-29") == {"mode": "full"}
+
+
+def test_upsert_remembers_last_run_that_saw_the_session_quiet(store):
+    upsert(store, [normalize(raw_session(id="session_A", updated_at="2026-11-01T03:00:00Z"))], "x")
+    mark_collected(store, "session_A")
+    upsert(store, [normalize(raw_session(id="session_A", updated_at="2026-11-21T03:00:00Z"))], "x",
+           last_run_at="2026-11-20T18:17:00Z")
+    assert store.sessions["session_A"]["quiet_until"] == "2026-11-20T18:17:00Z"
+    upsert(store, [normalize(raw_session(id="session_A", updated_at="2026-11-23T03:00:00Z"))], "x",
+           last_run_at="2026-11-22T18:17:00Z")                      # 아직 기록하지 않은 채 또 움직임
+    assert store.sessions["session_A"]["quiet_until"] == "2026-11-20T18:17:00Z"
+    mark_collected(store, "session_A")
+    assert "quiet_until" not in store.sessions["session_A"]

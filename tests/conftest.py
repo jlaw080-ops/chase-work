@@ -53,7 +53,7 @@ def _result_text(page: list) -> str:
 
 
 def write_transcript(path, pages, tool="mcp__claude-code-remote__list_sessions", saved_to=None,
-                     timestamps=None) -> Path:
+                     timestamps=None, inputs=None, broken=()) -> Path:
     """페이지마다 도구 호출 줄과 결과 줄을 가진 대화 기록 파일을 만든다.
 
     saved_to가 주어지면 결과 본문을 그 파일에 쓰고, 대화 기록에는 "저장됨" 안내문만 남긴다.
@@ -64,8 +64,11 @@ def write_transcript(path, pages, tool="mcp__claude-code-remote__list_sessions",
         tid = f"toolu_{n:04d}"
         lines.append({"type": "assistant", "message": {"role": "assistant", "content": [
             {"type": "text", "text": "목록을 읽습니다."},
-            {"type": "tool_use", "id": tid, "name": tool, "input": {"limit": 100}}]}})
+            {"type": "tool_use", "id": tid, "name": tool,
+             "input": inputs[n] if inputs else ({"limit": 100, "after_id": f"page{n}"} if n else {"limit": 100})}]}})
         text = _result_text(page)
+        if n in broken:
+            text = "Error: the tool call failed"
         if saved_to is not None:
             Path(saved_to).write_text(text, encoding="utf-8")
             text = (f"Error: result ({len(text)} characters) exceeds maximum allowed tokens. "

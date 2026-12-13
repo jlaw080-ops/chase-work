@@ -104,3 +104,23 @@ def test_span_entry_shows_range_in_history_and_period(rendered_store):
     assert "사전 검토 (w0002) · 시작 2026-11-15 · 마지막 2026-11-20" in status_md(rendered_store, "2026-12-13", RUN)
     assert "자료 검토" in period_md(rendered_store, "2026-11-16", "2026-11-17")
     assert "자료 검토" not in period_md(rendered_store, "2026-11-10", "2026-11-14")
+
+
+def test_status_shows_new_work_on_long_finished_card(rendered_store):
+    from chase import ledger
+    s = rendered_store
+    ledger.set_status(s, "w0004", "완료", "2026-10-03")
+    s.sessions["session_D"]["updated_at"] = "2026-12-12T03:00:00Z"
+    ledger.log_session(s, "session_D", "오타 수정", work_id="w0004")
+    md = status_md(s, "2026-12-13", RUN)
+    assert "### 완료한 뒤 새 작업이 생김" in md
+    assert "- 현장 조사 (w0004) · 시작 2026-11-25 · 마지막 2026-12-12 · 완료 2026-10-03" in md
+
+
+def test_status_header_counts_unread_pages(rendered_store):
+    md = status_md(rendered_store, "2026-12-13", {**RUN, "problems": ["한 페이지", "또 한 페이지"]})
+    assert "세션 기록 없는 변경 0 · 읽지 못한 페이지 2 · 볼트 대조 생략" in md
+
+
+def test_board_lines_carry_session_ids(rendered_store):
+    assert "(session_C)" in board_md(rendered_store, "2026-12-13")

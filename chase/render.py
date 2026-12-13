@@ -54,6 +54,8 @@ def status_md(store, today: str, run: dict | None, show_hidden: bool = False) ->
         head = (f"마지막 수집 {_stamp(run.get('at', ''))} · 새 기록 {run.get('new_logs', 0)} · "
                 f"확인 대기 {run.get('inbox_open', 0)} · 읽지 못한 세션 {run.get('unread', 0)} · "
                 f"세션 기록 없는 변경 {len(run.get('unlogged', []))}")
+        if run.get("problems"):
+            head += f" · 읽지 못한 페이지 {len(run['problems'])}"
         out.append(head + ("" if run.get("vault_checked") else " · 볼트 대조 생략"))
     else:
         out.append("아직 수집한 적 없음")
@@ -68,15 +70,18 @@ def status_md(store, today: str, run: dict | None, show_hidden: bool = False) ->
         works = [w for w in store.works.values() if w["project"] == p["key"]]
         works.sort(key=lambda w: (timeline.last_activity(w) or w["created"], w["id"]), reverse=True)
         stalled = [w for w in works if timeline.is_stalled(w, today)]
+        reopened = [w for w in works if w["status"] == "완료" and w.get("completed")
+                    and (timeline.last_activity(w) or "") > w["completed"]]
         groups = [
             ("### 진행 중", [(w, "") for w in works if w["status"] == "진행 중" and w not in stalled]),
             ("### 멈춤 (14일 이상)", [(w, f" · {timeline.idle_days(w, today)}일째") for w in stalled]),
+            ("### 완료한 뒤 새 작업이 생김", [(w, f" · 완료 {w['completed']}") for w in reopened]),
             ("### 보류", [(w, " · 사유: " + _one(next((h["reason"] for h in reversed(w["holds"])), "")))
                         for w in works if w["status"] == "보류"]),
             ("### 할 일", [(w, "") for w in works if w["status"] == "할 일"]),
             (f"### 최근 완료 ({RECENT_DONE_DAYS}일)",
              [(w, f" · 완료 {w['completed']}") for w in works if w["status"] == "완료" and w.get("completed")
-              and days_between(w["completed"], today) <= RECENT_DONE_DAYS]),
+              and w not in reopened and days_between(w["completed"], today) <= RECENT_DONE_DAYS]),
         ]
         oneoffs = sorted((o for o in store.oneoffs if o["project"] == p["key"]
                           and 0 <= days_between(o["date"], today) <= RECENT_DONE_DAYS),
@@ -245,6 +250,22 @@ def period_md(store, date_from: str, date_to: str, show_hidden: bool = False) ->
     return "\n".join(out) + "\n"
 
 
+# ---- 세션 ----
+def session_line(store, s: dict) -> str:
+    return (f"- 「{_one(s['title'])}」 ({s['id']}) {s.get('device', '')} · 마지막 {_stamp(s['updated_at'])} · "
+            f"{BUCKET_LABEL.get(s.get('bucket', ''), s.get('bucket', ''))} · 업무: {_placement(store, s)}")
+
+
+def sessions_md(store, find: str | None = None, limit: int = 30) -> str:
+    want = (find or "").casefold()
+    rows = [s for s in store.sessions.values() if want in s["title"].casefold() or want in s["id"].casefold()]
+    rows.sort(key=lambda s: (s.get("updated_at") or "", s["id"]), reverse=True)
+    out = [session_line(store, s) for s in (rows if find else rows[:limit])]
+    if not find and len(rows) > limit:
+        out.append(f"- … 외 {len(rows) - limit}개 (--find 로 제목의 낱말을 주면 찾아 줍니다)")
+    return "\n".join(out or ["조건에 맞는 세션이 없습니다."]) + "\n"
+
+
 # ---- 세션 현황 ----
 def board_md(store, today: str) -> str:
     out = [f"# 세션 현황 ({today} 기준)", "",
@@ -252,8 +273,7 @@ def board_md(store, today: str) -> str:
     for label, rows in sess.board(store, today).items():
         out.append(f"## {label} ({len(rows)})")
         for s in rows:
-            out.append(f"- 「{_one(s['title'])}」 {s.get('device', '')} · 마지막 {_stamp(s['updated_at'])} · "
-                       f"업무: {_placement(store, s)}")
+            out.append(session_line(store, s))
             if s.get("needs_action"):
                 out.append(f"  - 기다리는 것: {_one(s['needs_action'])}")
             elif s.get("recent_action"):

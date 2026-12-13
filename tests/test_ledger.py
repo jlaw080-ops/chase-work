@@ -324,10 +324,32 @@ def test_next_day_log_has_no_span(seeded):
     assert "since" not in seeded.works[w]["log"][1]
 
 
-def test_log_after_missed_days_spans_from_last_collection(seeded):
+def test_resumed_session_under_daily_collection_has_no_span(seeded):
+    """세션이 쉬다가 다시 움직였고 그 사이 수집은 매일 돌았다 → 기간으로 묶지 않고 공백이 보여야 한다."""
+    from chase.timeline import gaps
+    w = _long_session(seeded)
+    log_session(seeded, "session_A", "1", work_id=w)                         # 11/24
+    s = seeded.sessions["session_A"]
+    s.update(updated_at="2026-12-10T02:00:00Z", quiet_until="2026-12-09T18:17:00Z")   # 전날 수집 때는 그대로였다
+    log_session(seeded, "session_A", "2")
+    assert "since" not in seeded.works[w]["log"][1]
+    assert gaps(seeded.works[w]) == [{"from": "2026-11-24", "to": "2026-12-10", "days": 16}]
+    assert "quiet_until" not in s
+
+
+def test_log_after_collection_really_skipped_days_spans(seeded):
     w = _long_session(seeded)
     log_session(seeded, "session_A", "1", work_id=w)
-    seeded.sessions["session_A"]["updated_at"] = "2026-11-28T02:00:00Z"      # 수집이 며칠 빠진 뒤
+    s = seeded.sessions["session_A"]
+    s.update(updated_at="2026-12-10T02:00:00Z", quiet_until="2026-11-30T18:17:00Z")   # 마지막 수집이 12/01 새벽
+    log_session(seeded, "session_A", "2")
+    assert seeded.works[w]["log"][1]["since"] == "2026-12-01"
+
+
+def test_log_without_any_finished_run_spans_from_last_record(seeded):
+    w = _long_session(seeded)
+    log_session(seeded, "session_A", "1", work_id=w)
+    seeded.sessions["session_A"]["updated_at"] = "2026-11-28T02:00:00Z"
     log_session(seeded, "session_A", "2")
     assert seeded.works[w]["log"][1]["since"] == "2026-11-24"
 
@@ -346,3 +368,78 @@ def test_span_survives_inbox_and_move(seeded):
     w2 = create_work(seeded, "다른 카드", "ALPHA")
     move_session(seeded, "session_A", w2)
     assert seeded.works[w2]["log"][0]["since"] == "2026-11-20"
+
+
+# ---- 최종 검토에서 나온 것 ----
+def test_session_without_times_needs_explicit_date(seeded):
+    w = create_work(seeded, "제안서", "ALPHA")
+    seeded.sessions["session_A"].update(created_at="", updated_at="")
+    with pytest.raises(ChaseError):
+        log_session(seeded, "session_A", "x", work_id=w)
+    with pytest.raises(ChaseError):
+        log_oneoff(seeded, "session_A", "ALPHA", "x")
+    log_session(seeded, "session_A", "x", work_id=w, date="2026-11-24")
+    assert len(seeded.works[w]["log"]) == 1
+
+
+def test_reject_then_move_recovers_the_records(seeded):
+    from chase.sessions import pending
+    w = create_work(seeded, "제안서", "ALPHA")
+    i = inbox_classify(seeded, "session_A", guess="", reason="?", summary="1일차")
+    resolve(seeded, i, accept=False)
+    move_session(seeded, "session_A", w)
+    assert [e["summary"] for e in seeded.works[w]["log"]] == ["1일차"]
+    assert seeded.sessions["session_A"]["placement"] == "work"
+
+
+def test_detach_modes(seeded):
+    from chase.ledger import detach_session
+    from chase.sessions import pending
+    w = create_work(seeded, "제안서", "ALPHA")
+    log_session(seeded, "session_A", "x", work_id=w)
+    move_session(seeded, "session_A", w)
+    detach_session(seeded, "session_A", "oneoff", project="베타")
+    assert seeded.works[w]["log"] == [] and seeded.oneoffs[0]["project"] == "베타"
+    assert (seeded.sessions["session_A"]["placement"], seeded.sessions["session_A"]["confirmed"]) == ("oneoff", False)
+    detach_session(seeded, "session_A", "ignore")
+    assert seeded.oneoffs == [] and seeded.sessions["session_A"]["placement"] == "ignored"
+    assert "session_A" not in [s["id"] for s in pending(seeded)]
+    detach_session(seeded, "session_A", "pending")                   # 제외를 되돌린다
+    assert seeded.sessions["session_A"]["placement"] is None
+    assert "session_A" in [s["id"] for s in pending(seeded)]
+    with pytest.raises(ChaseError):
+        detach_session(seeded, "session_A", "oneoff")                # 프로젝트 없음
+
+
+def test_remove_manual_record(seeded):
+    from chase.ledger import remove_manual
+    w = create_work(seeded, "제안서", "ALPHA")
+    log_manual(seeded, w, "2026-11-22", "전화 회의")
+    log_manual(seeded, w, "2026-11-22", "자료 수령")
+    log_session(seeded, "session_A", "x", work_id=w, date="2026-11-22")
+    with pytest.raises(ChaseError):
+        remove_manual(seeded, w, "2026-11-22")                       # 둘 중 무엇인지 모름
+    remove_manual(seeded, w, "2026-11-22", find="전화")
+    assert [e["summary"] for e in seeded.works[w]["log"]] == ["자료 수령", "x"]
+    with pytest.raises(ChaseError):
+        remove_manual(seeded, w, "2026-11-23")
+
+
+def test_remove_relation_both_sides(seeded):
+    from chase.ledger import remove_relation
+    a = create_work(seeded, "A", "ALPHA")
+    b = create_work(seeded, "B", "ALPHA")
+    add_relation(seeded, a, b, "선행")
+    remove_relation(seeded, b, a)
+    assert seeded.works[a]["related"] == [] and seeded.works[b]["related"] == []
+    with pytest.raises(ChaseError):
+        remove_relation(seeded, a, b)
+
+
+def test_edit_project(seeded):
+    from chase.ledger import edit_project
+    edit_project(seeded, "alpha", name="알파 새 이름", add_alias="A1", add_vault_path="02_Areas/알파", hidden=True)
+    p = seeded.project("A1")
+    assert (p["key"], p["name"], p["hidden"]) == ("ALPHA", "알파 새 이름", True) and "02_Areas/알파" in p["vault_paths"]
+    with pytest.raises(ChaseError):
+        edit_project(seeded, "ALPHA", add_alias="베타")              # 다른 프로젝트 이름과 겹침

@@ -31,10 +31,8 @@ def _parse_page(text: str) -> list[dict]:
     start = text.find('{"ccr"')
     if start < 0:
         raise ValueError("세션 목록 본문을 찾지 못함")
-    end_marker = text.find("</other-session", start)
-    body = text[start:end_marker if end_marker >= 0 else len(text)]
-    body = body[: body.rfind("}") + 1]
-    data = json.loads(body)["ccr"]["data"]
+    obj, _ = json.JSONDecoder().raw_decode(text[start:])   # 뒤따르는 안내문이나 제목 속 글자에 흔들리지 않는다
+    data = obj["ccr"]["data"]
     if not isinstance(data, list):
         raise ValueError("세션 목록이 목록 모양이 아님")
     return [x for x in data if isinstance(x, dict) and x.get("id")]
@@ -47,9 +45,10 @@ def extract_session_pages(transcript: Path, since: str | None = None) -> tuple[l
     대화 기록에 지난 날의 목록도 남아 있기 때문이다. 시각이 안 적힌 줄은 건너뛰지 않는다.
     """
     cutoff = parse_iso(since) if since else None
-    calls: set[str] = set()
+    calls: dict[str, str] = {}          # 도구 호출 id → 무엇을 요청했는지(같은 요청을 다시 부른 것을 알아보려고)
+    read_ok: set[str] = set()
     raws: list[dict] = []
-    problems: list[str] = []
+    failed: list[tuple[str, str]] = []
     with Path(transcript).open(encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
@@ -70,7 +69,7 @@ def extract_session_pages(transcript: Path, since: str | None = None) -> tuple[l
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "tool_use" and str(block.get("name", "")).endswith(TOOL_SUFFIX):
-                    calls.add(block.get("id"))
+                    calls[block.get("id")] = json.dumps(block.get("input"), sort_keys=True, ensure_ascii=False)
                 elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls and not too_old:
                     text = _result_text(block.get("content"))
                     saved = _SAVED.search(text) if '{"ccr"' not in text else None
@@ -78,17 +77,25 @@ def extract_session_pages(transcript: Path, since: str | None = None) -> tuple[l
                         if saved:
                             text = Path(saved.group(1)).read_text(encoding="utf-8", errors="replace")
                         raws.extend(_parse_page(text))
+                        read_ok.add(calls[block["tool_use_id"]])
                     except (OSError, ValueError, KeyError, TypeError) as e:
-                        where = saved.group(1) if saved else f"도구 호출 {block.get('tool_use_id')}"
-                        problems.append(f"세션 목록 한 페이지를 읽지 못했습니다 ({where}): {e}")
-    return raws, problems
+                        where = saved.group(1) if saved else f"요청 {calls[block['tool_use_id']]}"
+                        failed.append((calls[block["tool_use_id"]],
+                                       f"세션 목록 한 페이지를 읽지 못했습니다 ({where}): {e}"))
+    # 같은 요청을 다시 불러 성공했으면 앞의 실패는 문제로 치지 않는다
+    return raws, [msg for key, msg in failed if key not in read_ok]
 
 
 def normalize(raw: dict) -> dict:
     """세션 레코드 중 '목록에서 오는' 부분."""
-    origin = raw.get("origin") or ""
-    kind = raw.get("environment_kind") or ""
-    all_tags = [t for t in (raw.get("tags") or []) if isinstance(t, str)]
+    def text(key):
+        value = raw.get(key)
+        return value if isinstance(value, str) else ("" if value is None else str(value))
+
+    origin = text("origin")
+    kind = text("environment_kind")
+    tags = raw.get("tags")
+    all_tags = [t for t in (tags if isinstance(tags, list) else []) if isinstance(t, str)]
     machine = next((t[len(_MACHINE):] for t in all_tags if t.startswith(_MACHINE)), "")
     if origin in ("android", "ios"):
         device = "휴대폰"
@@ -98,24 +105,25 @@ def normalize(raw: dict) -> dict:
         device = "클라우드"
     else:
         device = "기타"
-    bucket = raw.get("status_bucket") or ""
+    bucket = text("status_bucket")
     if bucket.startswith(_BUCKET_PREFIX):
         bucket = bucket[len(_BUCKET_PREFIX):]
-    summary = raw.get("post_turn_summary") or {}
+    summary = raw.get("post_turn_summary")
+    summary = summary if isinstance(summary, dict) else {}
     return {
-        "id": raw["id"],
-        "title": (raw.get("title") or "").strip() or "(제목 없음)",
+        "id": str(raw["id"]),
+        "title": text("title").strip() or "(제목 없음)",
         "origin": origin,
         "environment_kind": kind,
         "device": device,
         "machine_id": machine,
         "tags": [t for t in all_tags if not t.startswith(_MACHINE)],
-        "created_at": raw.get("created_at") or "",
-        "updated_at": raw.get("updated_at") or raw.get("created_at") or "",
+        "created_at": text("created_at"),
+        "updated_at": text("updated_at") or text("created_at"),
         "bucket": bucket,
-        "archived": (raw.get("session_status") or "").endswith("ARCHIVED"),
-        "recent_action": (summary.get("recent_action") or "").strip(),
-        "needs_action": (summary.get("needs_action") or "").strip(),
+        "archived": text("session_status").endswith("ARCHIVED"),
+        "recent_action": str(summary.get("recent_action") or "").strip(),
+        "needs_action": str(summary.get("needs_action") or "").strip(),
     }
 
 

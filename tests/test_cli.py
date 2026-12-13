@@ -185,3 +185,41 @@ def test_ingest_without_any_list_result_returns_2(tmp_path, capsys):
     t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_A")]], tool="mcp__other__something")
     assert main(["ingest", "--transcript", str(t)], root=root) == 2
     assert "찾지 못했습니다" in capsys.readouterr().out
+
+
+# ---- 최종 검토에서 나온 것 ----
+def test_sessions_find_lists_ids(tmp_path, capsys):
+    root, run = setup(tmp_path, [raw_session(id="session_A", title="제안서 초안"), raw_session(id="session_B", title="단가 조회")])
+    run("oneoff", "session_B", "--project", "ALPHA", "--summary", "조회")
+    capsys.readouterr()
+    assert run("sessions", "--find", "단가") == 0
+    out = capsys.readouterr().out
+    assert "session_B" in out and "단발 작업" in out and "session_A" not in out
+
+
+def test_undo_commands(tmp_path, capsys):
+    root, run = setup(tmp_path, [raw_session(id="session_A")])
+    run("new-work", "--title", "A", "--project", "ALPHA", "--session", "session_A", "--summary", "x")
+    run("new-work", "--title", "B", "--project", "ALPHA")
+    run("manual", "w0001", "--summary", "잘못 넣은 기록")
+    run("relate", "w0001", "w0002", "--type", "참조")
+    assert run("remove-record", "w0001", "--date", TODAY) == 0
+    assert run("unrelate", "w0001", "w0002") == 0
+    assert run("detach", "session_A", "--oneoff", "베타") == 0
+    assert run("edit-project", "베타", "--add-alias", "B2") == 0
+    assert run("vault-ignore-author", "시험 봇") == 0
+    w = json.loads((root / "data" / "works" / "w0001.json").read_text(encoding="utf-8"))
+    assert w["log"] == [] and w["related"] == []
+    assert json.loads((root / "data" / "meta.json").read_text(encoding="utf-8"))["vault_exclude_authors"] == ["시험 봇"]
+    assert json.loads((root / "data" / "oneoffs.json").read_text(encoding="utf-8"))[0]["project"] == "베타"
+
+
+def test_stale_run_file_is_restarted(tmp_path, capsys):
+    root, run = setup(tmp_path, [raw_session(id="session_A")])
+    cur = root / "data" / "runs" / "_current.json"
+    cur.write_text(json.dumps({"started": "2026-01-01T00:00:00Z", "entries": ["zzz"], "problems": ["옛 문제"]}),
+                   encoding="utf-8")
+    t = write_transcript(tmp_path / "t2.jsonl", [[raw_session(id="session_A")]])
+    assert run("ingest", "--transcript", str(t)) == 0
+    now = json.loads(cur.read_text(encoding="utf-8"))
+    assert now["problems"] == [] and now["entries"] == [] and now["started"] > "2026-12-01"

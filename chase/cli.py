@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import guard, ingest, ledger, render, sessions, timeline, vaultcheck
 from .store import ChaseError, Store
-from .timeutil import kst_date, now_iso, today_kst
+from .timeutil import kst_date, now_iso, parse_iso, today_kst
 
 INGEST_MAX_AGE_HOURS = 12
 VAULT_SINCE_DAYS = 14
@@ -39,6 +39,14 @@ def _write_json(path: Path, value) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _fresh(stamp: str | None, hours: float) -> bool:
+    """stamp(UTC ISO)가 지금으로부터 hours 시간 안쪽인가."""
+    try:
+        return datetime.now(timezone.utc) - parse_iso(stamp) <= timedelta(hours=hours)
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def _fingerprints(store) -> list[str]:
@@ -86,9 +94,17 @@ def c_ingest(store, a, today, root):
     since = (datetime.now(timezone.utc) - timedelta(hours=a.max_age_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     raws, problems = ingest.extract_session_pages(transcript, since=since)
     cur_path = _runs(root) / "_current.json"
-    cur = _read_json(cur_path, None) or {"started": now_iso(), "entries": _fingerprints(store), "problems": []}
-    cur["problems"] = sorted(set(cur["problems"]) | set(problems))
-    counts = sessions.upsert(store, [ingest.normalize(r) for r in raws], now_iso())
+    cur = _read_json(cur_path, None)
+    if not cur or not _fresh(cur.get("started"), a.max_age_hours):   # 끝맺지 못한 지난 수집의 흔적은 버린다
+        cur = {"started": now_iso(), "entries": _fingerprints(store)}
+    records = []
+    for r in raws:
+        try:
+            records.append(ingest.normalize(r))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            problems.append(f"세션 한 건의 모양이 이상해 건너뛰었습니다 ({str(r.get('id'))[:40]}): {e}")
+    cur["problems"] = problems     # ingest는 매번 이번 수집의 목록 전체를 다시 읽으므로 그대로 바꿔 쓴다
+    counts = sessions.upsert(store, records, now_iso(), last_run_at=(_last_run(root) or {}).get("at"))
     store.save()
     _write_json(cur_path, cur)
     print(f"새 세션 {counts['new']} · 바뀐 세션 {counts['changed']} · 읽지 못한 페이지 {len(problems)}"
@@ -203,6 +219,45 @@ def c_add_project(store, a, today, root):
     return 0
 
 
+def c_edit_project(store, a, today, root):
+    hidden = True if a.hide else (False if a.show else None)
+    ledger.edit_project(store, a.key, name=a.name, add_alias=a.add_alias, add_vault_path=a.add_vault_path, hidden=hidden)
+    print(f"프로젝트를 고쳤습니다: {store.project(a.key)['key']}")
+    return 0
+
+
+def c_vault_ignore_author(store, a, today, root):
+    ledger.add_vault_exclude_author(store, a.name)
+    print(f"볼트 대조에서 뺄 작성자: {', '.join(store.meta['vault_exclude_authors'])}")
+    return 0
+
+
+def c_remove_record(store, a, today, root):
+    ledger.remove_manual(store, a.work_id, a.date, find=a.find)
+    print(f"직접 기록 한 줄을 지웠습니다: {render._work_ref(store, a.work_id)}")
+    return 0
+
+
+def c_unrelate(store, a, today, root):
+    ledger.remove_relation(store, a.a, a.b)
+    print(f"관계를 지웠습니다: {render._work_ref(store, a.a)} ↔ {render._work_ref(store, a.b)}")
+    return 0
+
+
+def c_detach(store, a, today, root):
+    mode = "oneoff" if a.oneoff else ("ignore" if a.ignore else "pending")
+    ledger.detach_session(store, a.session_id, mode, project=a.oneoff)
+    what = {"oneoff": "단발 작업으로 옮겼습니다", "ignore": "업무가 아닌 것으로 제외했습니다(앞으로 수집하지 않음)",
+            "pending": "기록을 지웠고 다음 수집에서 다시 분류합니다"}[mode]
+    print(f"「{render._one(store.sessions[a.session_id]['title'])}」 — {what}.")
+    return 0
+
+
+def c_sessions(store, a, today, root):
+    print(render.sessions_md(store, a.find), end="")
+    return 0
+
+
 def c_works(store, a, today, root):
     key = store.project(a.project)["key"] if a.project else None
     want = (a.find or "").casefold()
@@ -250,7 +305,7 @@ def c_status(store, a, today, root):
 def c_vault_check(store, a, today, root):
     since = ledger._day(a.since) if a.since else (date.fromisoformat(today) - timedelta(days=VAULT_SINCE_DAYS)).isoformat()
     changes = vaultcheck.vault_changes(Path(a.vault), since, exclude_authors=store.meta.get("vault_exclude_authors", []))
-    _write_json(_runs(root) / "_vault.json", {"since": since, "changes": [list(c) for c in changes]})
+    _write_json(_runs(root) / "_vault.json", {"at": now_iso(), "since": since, "changes": [list(c) for c in changes]})
     print(f"볼트 변경 {len(changes)}건을 읽었습니다 ({since} 이후). 지금 기준으로 기록 없는 변경 "
           f"{len(vaultcheck.unlogged_changes(store, changes))}건 — finish-run이 최종 계산합니다.")
     return 0
@@ -262,31 +317,39 @@ def c_finish_run(store, a, today, root):
     runs = _runs(root)
     cur = _read_json(runs / "_current.json", None)
     vault = _read_json(runs / "_vault.json", None)
+    if vault and not _fresh(vault.get("at"), INGEST_MAX_AGE_HOURS):
+        vault = None                      # 지난 수집 때 읽어 둔 볼트 이력은 쓰지 않는다
     left = sessions.pending(store)
+    problems = cur["problems"] if cur else []
     before = set(cur["entries"]) if cur else None
     run = {
         "at": now_iso(), "scan": a.scan,
         "new_logs": sum(f not in before for f in _fingerprints(store)) if before is not None else 0,
         "inbox_open": sum(x["open"] for x in store.inbox),
         "unread": len(left), "unread_ids": [s["id"] for s in left],
-        "problems": cur["problems"] if cur else [],
+        "problems": problems,
         "vault_checked": vault is not None,
         "unlogged": vaultcheck.unlogged_changes(store, [tuple(c) for c in vault["changes"]]) if vault else [],
     }
-    if a.scan == "full":
+    if a.scan == "full" and not problems:     # 못 읽은 페이지가 있으면 "끝까지 훑었다"고 적지 않는다
         store.meta["last_full_scan"] = today
     store.save()
     _write_json(runs / f"{today}.json", run)
     _write_status(root, store, today)
-    for f in (runs / "_current.json", runs / "_vault.json"):
-        f.unlink(missing_ok=True)
     print(f"수집 마무리: 새 기록 {run['new_logs']} · 확인 대기 {run['inbox_open']} · 읽지 못한 세션 {run['unread']} · "
-          f"세션 기록 없는 변경 {len(run['unlogged'])}" + ("" if run["vault_checked"] else " · 볼트 대조 생략"))
+          f"세션 기록 없는 변경 {len(run['unlogged'])}"
+          + (f" · 읽지 못한 페이지 {len(problems)}" if problems else "")
+          + ("" if run["vault_checked"] else " · 볼트 대조 생략"))
     if left:
         print("아직 기록하지 않은 세션이 남아 있습니다:")
         for s in left:
             print(f"- {s['id']} 「{render._one(s['title'])}」")
-        return 2
+    for p in problems:
+        print(f"- 문제: {p}")
+    if left or problems:
+        return 2                          # 실행 중 자료(_current, _vault)는 남겨 둔다: 고친 뒤 다시 마무리할 수 있게
+    for f in (runs / "_current.json", runs / "_vault.json"):
+        f.unlink(missing_ok=True)
     return 0
 
 
@@ -400,6 +463,32 @@ def _parser() -> _Parser:
     sp.add_argument("--vault-path", action="append", default=[])
     sp.add_argument("--hidden", action="store_true")
 
+    sp = cmd("edit-project", c_edit_project, "프로젝트의 설명 이름·다른 이름·볼트 폴더·숨김을 고친다", save=True)
+    sp.add_argument("key")
+    sp.add_argument("--name")
+    sp.add_argument("--add-alias")
+    sp.add_argument("--add-vault-path")
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("--hide", action="store_true")
+    g.add_argument("--show", action="store_true")
+    sp = cmd("vault-ignore-author", c_vault_ignore_author, "볼트 대조에서 뺄 커밋 작성자(자동 기록 봇)를 등록한다", save=True)
+    sp.add_argument("name")
+    sp = cmd("remove-record", c_remove_record, "잘못 넣은 직접 기록 한 줄을 지운다", save=True)
+    sp.add_argument("work_id")
+    sp.add_argument("--date", required=True)
+    sp.add_argument("--find")
+    sp = cmd("unrelate", c_unrelate, "두 카드 사이의 관계를 지운다", save=True)
+    sp.add_argument("a")
+    sp.add_argument("b")
+    sp = cmd("detach", c_detach, "세션을 카드에서 떼어 낸다", save=True)
+    sp.add_argument("session_id")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--oneoff", metavar="프로젝트", help="기록을 그 프로젝트의 단발 작업으로 옮긴다")
+    g.add_argument("--ignore", action="store_true", help="업무가 아님: 기록을 지우고 앞으로 수집하지 않는다")
+    g.add_argument("--pending", action="store_true", help="기록을 지우고 다음 수집에서 다시 분류한다(제외를 되돌릴 때도)")
+
+    sp = cmd("sessions", c_sessions, "세션 목록과 세션 id (제목의 낱말로 찾기)")
+    sp.add_argument("--find")
     sp = cmd("works", c_works, "카드 목록")
     sp.add_argument("--find")
     sp.add_argument("--project")

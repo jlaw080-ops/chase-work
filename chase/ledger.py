@@ -30,6 +30,17 @@ def _text(value: str, what: str) -> str:
     return value
 
 
+def _session_day(session: dict, date: str | None) -> str:
+    """기록할 날짜: 알려 준 날짜, 없으면 세션이 마지막으로 움직인 한국 날짜."""
+    if date:
+        return _day(date)
+    try:
+        return kst_date(session["updated_at"])
+    except (ValueError, TypeError, AttributeError, KeyError):
+        raise ChaseError(f"'{session.get('title')}' 세션에는 움직인 시각이 없어 날짜를 알 수 없습니다. "
+                         "--date 로 날짜를 알려 주세요.") from None
+
+
 def _sort_log(work: dict) -> None:
     work["log"].sort(key=lambda e: e["date"])  # 같은 날짜끼리는 넣은 순서 유지
 
@@ -43,10 +54,13 @@ def _span_start(session: dict, day: str) -> str | None:
     last = session.get("collected_updated_at")
     if last:
         start = kst_date(last)
+        if session.get("quiet_until"):   # 그 뒤의 수집에서 "그대로"였던 것을 봤다면 그날까지는 쉰 것이다
+            start = max(start, kst_date(session["quiet_until"]))
         return start if days_between(start, day) >= 2 else None
-    if not session.get("created_at"):
+    try:
+        start = kst_date(session["created_at"])
+    except (ValueError, TypeError, AttributeError, KeyError):
         return None
-    start = kst_date(session["created_at"])
     return start if start < day else None
 
 
@@ -95,6 +109,14 @@ def _take(store, session_id: str) -> list[dict]:
             out += [{"date": e["date"], "summary": e["summary"], "session_title": title,
                      "since": e.get("since")} for e in item["entries"]]
             _close(item, True)
+    if store.sessions[session_id].get("placement") == "ignored":
+        # "업무 아님"으로 거절했던 세션을 다시 살릴 때: 거절된 항목에 남아 있던 기록을 되찾는다
+        for item in reversed(store.inbox):
+            if item["kind"] == "classify" and item["session_id"] == session_id and item.get("accepted") is False:
+                out += [{"date": e["date"], "summary": e["summary"], "session_title": title,
+                         "since": e.get("since")} for e in item.get("entries", [])]
+                item["entries"] = []
+                break
     return sorted(out, key=lambda e: e["date"])
 
 
@@ -115,6 +137,32 @@ def add_project(store, key: str, name: str, aliases=(), vault_paths=(), hidden: 
     store.projects.append({"key": key, "name": name, "aliases": aliases,
                            "vault_paths": [v.strip().rstrip("/") for v in vault_paths if v and v.strip()],
                            "hidden": bool(hidden)})
+
+
+def edit_project(store, key: str, name=None, add_alias=None, add_vault_path=None, hidden=None) -> None:
+    p = store.project(key)
+    others = {n.casefold() for q in store.projects if q is not p
+              for n in (q["key"], q.get("name", ""), *q.get("aliases", [])) if n}
+    clash = [n for n in (name, add_alias) if n and n.strip().casefold() in others]
+    if clash:
+        raise ChaseError(f"다른 프로젝트가 쓰고 있는 이름입니다: {', '.join(clash)}")
+    if name is not None:
+        p["name"] = _text(name, "프로젝트 설명 이름")
+    if add_alias is not None and _text(add_alias, "다른 이름") not in p.setdefault("aliases", []):
+        p["aliases"].append(add_alias.strip())
+    if add_vault_path is not None:
+        path = _text(add_vault_path, "볼트 경로").rstrip("/")
+        if path not in p.setdefault("vault_paths", []):
+            p["vault_paths"].append(path)
+    if hidden is not None:
+        p["hidden"] = bool(hidden)
+
+
+def add_vault_exclude_author(store, name: str) -> None:
+    """볼트 대조에서 뺄 커밋 작성자(자동 기록 봇 등)."""
+    authors = store.meta.setdefault("vault_exclude_authors", [])
+    if _text(name, "작성자 이름") not in authors:
+        authors.append(name.strip())
 
 
 # ---- 카드 ----
@@ -204,6 +252,14 @@ def add_relation(store, a: str, b: str, rel_type: str, evidence: str = "") -> No
             work["related"].append({"id": other, "type": kind, "evidence": evidence})
 
 
+def remove_relation(store, a: str, b: str) -> None:
+    wa, wb = store.work(a), store.work(b)
+    if not any(r["id"] == b for r in wa["related"]) and not any(r["id"] == a for r in wb["related"]):
+        raise ChaseError(f"{a} 와 {b} 사이에는 등록된 관계가 없습니다.")
+    wa["related"] = [r for r in wa["related"] if r["id"] != b]
+    wb["related"] = [r for r in wb["related"] if r["id"] != a]
+
+
 # ---- 기록 ----
 def log_session(store, session_id: str, summary: str, work_id: str | None = None,
                 date: str | None = None, confirm: bool = False) -> None:
@@ -220,7 +276,7 @@ def log_session(store, session_id: str, summary: str, work_id: str | None = None
         if s.get("placement") == "inbox":
             raise ChaseError(f"'{s['title']}' 세션은 확인 대기 중입니다. inbox-classify로 기록을 더하거나, "
                              "사용자가 확인한 뒤 resolve 하세요.")
-    day = _day(date) if date else kst_date(s["updated_at"])
+    day = _session_day(s, date)
     since = None if date else _span_start(s, day)
     _attach(store, s, w, _take(store, session_id))
     _put_session_entry(w, session_id, s["title"], day, summary, since)
@@ -238,13 +294,49 @@ def log_manual(store, work_id: str, date: str, summary: str) -> None:
     _sort_log(w)
 
 
+def remove_manual(store, work_id: str, date: str, find: str | None = None) -> None:
+    """잘못 넣은 직접 기록을 지운다. 세션 기록은 지우지 않는다(세션을 옮기거나 떼어 낸다)."""
+    w = store.work(work_id)
+    day = _day(date)
+    want = (find or "").strip()
+    hit = [e for e in w["log"] if e["source"] == "manual" and e["date"] == day and want in e["summary"]]
+    if len(hit) != 1:
+        have = "; ".join(f"{e['date']} {e['summary']}" for e in w["log"] if e["source"] == "manual") or "(없음)"
+        why = "지울 직접 기록을 찾지 못했습니다" if not hit else "그 날짜에 맞는 직접 기록이 여러 개입니다(--find 로 낱말을 알려 주세요)"
+        raise ChaseError(f"{why}. 이 카드의 직접 기록: {have}")
+    w["log"].remove(hit[0])
+
+
+def detach_session(store, session_id: str, mode: str, project: str | None = None) -> None:
+    """세션을 지금 자리에서 떼어 낸다. mode: oneoff(단발 작업으로) / ignore(업무 아님) / pending(다시 분류)."""
+    s = store.session(session_id)
+    if mode not in ("oneoff", "ignore", "pending"):
+        raise ChaseError(f"알 수 없는 방식입니다: '{mode}'")
+    key = None
+    if mode == "oneoff":
+        if not project:
+            raise ChaseError("단발 작업으로 옮기려면 프로젝트를 알려 주세요.")
+        key = store.project(project)["key"]
+    entries = _take(store, session_id)
+    if mode == "oneoff":
+        if not entries:
+            raise ChaseError(f"'{s['title']}' 세션에는 옮길 기록이 없습니다.")
+        store.oneoffs.extend({"project": key, "session_id": session_id, "date": e["date"],
+                              "title": e["session_title"], "summary": e["summary"]} for e in entries)
+        s.update(placement="oneoff", work_id=None, confirmed=False)
+    elif mode == "ignore":
+        s.update(placement="ignored", work_id=None, confirmed=False)
+    else:
+        s.update(placement=None, work_id=None, confirmed=False, collected_updated_at=None)
+
+
 def log_oneoff(store, session_id: str, project: str, summary: str, date: str | None = None) -> None:
     s = store.session(session_id)
     key = store.project(project)["key"]
     summary = _text(summary, "요약")
     if s.get("placement") == "work":
         raise ChaseError(f"'{s['title']}' 세션은 이미 {s['work_id']} 카드에 연결돼 있습니다. `log`로 기록하세요.")
-    day = _day(date) if date else kst_date(s["updated_at"])
+    day = _session_day(s, date)
     carried = _take(store, session_id)  # 단발·확인 대기에 있던 다른 날 기록
     rows = {e["date"]: {"project": key, "session_id": session_id, "date": e["date"],
                         "title": e["session_title"], "summary": e["summary"]} for e in carried}
@@ -326,7 +418,7 @@ def inbox_classify(store, session_id: str, guess: str, reason: str, summary: str
     summary = _text(summary, "요약")
     if s.get("placement") == "work":
         raise ChaseError(f"'{s['title']}' 세션은 이미 {s['work_id']} 카드에 연결돼 있습니다. `log`로 기록하세요.")
-    day = _day(date) if date else kst_date(s["updated_at"])
+    day = _session_day(s, date)
     since = None if date else _span_start(s, day)
     item = _open_item(store, "classify", session_id=session_id)
     entries = {e["date"]: dict(e) for e in (item["entries"] if item else [])}
