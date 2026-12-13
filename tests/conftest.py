@@ -76,3 +76,14 @@ def write_transcript(path, pages, tool="mcp__claude-code-remote__list_sessions",
             {"type": "tool_result", "tool_use_id": tid, "content": content}]}})
     path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
     return path
+
+
+@pytest.fixture
+def seeded(store):
+    """세션 두 개(session_A, session_B)가 색인에 들어 있는 장부."""
+    from chase.ingest import normalize
+    from chase.sessions import upsert
+    upsert(store, [normalize(raw_session(id="session_A", updated_at="2026-11-24T03:00:00Z")),
+                   normalize(raw_session(id="session_B", title="다른 세션", created_at="2026-11-20T01:00:00Z",
+                                         updated_at="2026-11-20T02:00:00Z"))], "2026-11-25T00:00:00Z")
+    return store

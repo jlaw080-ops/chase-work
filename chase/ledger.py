@@ -1,0 +1,363 @@
+"""업무 카드와 장부를 바꾸는 모든 작업.
+
+여기 함수들은 store(메모리)만 바꾼다. 파일 저장은 명령 끝에서 한 번만 한다.
+그래서 중간에 오류가 나면 파일은 하나도 바뀌지 않는다.
+"""
+from __future__ import annotations
+
+from datetime import date as _date
+
+from .sessions import mark_collected
+from .store import STATUSES, ChaseError
+from .timeutil import kst_date, today_kst
+
+REL_PAIR = {"선행": "후속", "후속": "선행", "참조": "참조"}
+START_STATUSES = ("할 일", "진행 중")
+
+
+# ---- 작은 도우미 ----
+def _day(value: str) -> str:
+    try:
+        return _date.fromisoformat(value).isoformat()
+    except (TypeError, ValueError):
+        raise ChaseError(f"날짜는 2026-11-24 같은 모양이어야 합니다: '{value}'") from None
+
+
+def _text(value: str, what: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        raise ChaseError(f"{what}이(가) 비어 있습니다.")
+    return value
+
+
+def _sort_log(work: dict) -> None:
+    work["log"].sort(key=lambda e: e["date"])  # 같은 날짜끼리는 넣은 순서 유지
+
+
+def _put_session_entry(work: dict, session_id: str, title: str, day: str, summary: str) -> None:
+    entry = {"date": day, "session_id": session_id, "session_title": title, "source": "session", "summary": summary}
+    for i, e in enumerate(work["log"]):
+        if e.get("session_id") == session_id and e["date"] == day:
+            work["log"][i] = entry
+            return
+    work["log"].append(entry)
+    _sort_log(work)
+
+
+def _close(item: dict, accepted: bool, today: str | None = None) -> None:
+    item.update(open=False, accepted=accepted, resolved=today or today_kst())
+
+
+def _open_item(store, kind: str, **match):
+    for item in store.inbox:
+        if item["open"] and item["kind"] == kind and all(item.get(k) == v for k, v in match.items()):
+            return item
+    return None
+
+
+def _take(store, session_id: str) -> list[dict]:
+    """이 세션의 기록을 카드·단발·확인 대기 어디에 있든 모두 꺼낸다(꺼낸 곳에서는 지운다)."""
+    title = store.sessions[session_id]["title"]
+    out: list[dict] = []
+    for work in store.works.values():
+        mine = [e for e in work["log"] if e.get("session_id") == session_id]
+        if mine:
+            work["log"] = [e for e in work["log"] if e.get("session_id") != session_id]
+            out += [{"date": e["date"], "summary": e["summary"], "session_title": e["session_title"]} for e in mine]
+    out += [{"date": o["date"], "summary": o["summary"], "session_title": o["title"]}
+            for o in store.oneoffs if o["session_id"] == session_id]
+    store.oneoffs[:] = [o for o in store.oneoffs if o["session_id"] != session_id]
+    for item in store.inbox:
+        if item["open"] and item["kind"] == "classify" and item["session_id"] == session_id:
+            out += [{"date": e["date"], "summary": e["summary"], "session_title": title} for e in item["entries"]]
+            _close(item, True)
+    return sorted(out, key=lambda e: e["date"])
+
+
+def _attach(store, session: dict, work: dict, entries: list[dict]) -> None:
+    for e in entries:
+        _put_session_entry(work, session["id"], e["session_title"], e["date"], e["summary"])
+    session.update(placement="work", work_id=work["id"])
+
+
+# ---- 카드 ----
+def create_work(store, title: str, project: str, status: str = "진행 중", today: str | None = None) -> str:
+    title = _text(title, "업무 제목")
+    key = store.project(project)["key"]
+    if status not in START_STATUSES:
+        raise ChaseError(f"새 카드의 상태는 {' / '.join(START_STATUSES)} 중 하나여야 합니다: '{status}' "
+                         "(보류·완료는 만든 뒤 set-status로 바꾸세요)")
+    for w in store.works.values():
+        if w["project"] == key and w["title"].casefold() == title.casefold():
+            raise ChaseError(f"'{key}' 프로젝트에 같은 제목의 카드가 이미 있습니다: {w['id']} {w['title']}")
+    wid = store.next_id("w")
+    store.works[wid] = {
+        "id": wid, "title": title, "project": key, "status": status,
+        "created": _day(today) if today else today_kst(), "completed": None,
+        "holds": [], "related": [], "vault_paths": [], "purpose": "", "deliverables": [],
+        "todos": [], "notes": "", "log": [],
+    }
+    return wid
+
+
+def edit_work(store, work_id: str, *, title=None, project=None, purpose=None, notes=None,
+              add_todo=None, done_todo=None, add_deliverable=None, add_vault_path=None) -> None:
+    w = store.work(work_id)
+    new_project = store.project(project)["key"] if project is not None else None
+    if done_todo is not None:
+        hit = [t for t in w["todos"] if t["text"] == done_todo.strip()]
+        if not hit:
+            have = ", ".join(f"'{t['text']}'" for t in w["todos"]) or "(없음)"
+            raise ChaseError(f"'{done_todo}' 할 일을 찾을 수 없습니다. 이 카드의 할 일: {have}")
+    if title is not None:
+        w["title"] = _text(title, "업무 제목")
+    if new_project is not None:
+        w["project"] = new_project
+    if purpose is not None:
+        w["purpose"] = purpose.strip()
+    if notes is not None:
+        w["notes"] = notes.strip()
+    if add_todo is not None:
+        text = _text(add_todo, "할 일")
+        if all(t["text"] != text for t in w["todos"]):
+            w["todos"].append({"text": text, "done": False})
+    if done_todo is not None:
+        for t in hit:
+            t["done"] = True
+    for value, field in ((add_deliverable, "deliverables"), (add_vault_path, "vault_paths")):
+        if value is not None:
+            value = _text(value, "값")
+            if value not in w[field]:
+                w[field].append(value)
+
+
+def set_status(store, work_id: str, status: str, date: str, reason: str = "") -> None:
+    w = store.work(work_id)
+    if status not in STATUSES:
+        raise ChaseError(f"상태는 {' / '.join(STATUSES)} 중 하나여야 합니다: '{status}'")
+    day = _day(date)
+    reason = (reason or "").strip()
+    if status == "보류" and not reason:
+        raise ChaseError("보류에는 사유가 필요합니다 (--reason).")
+    open_hold = next((h for h in w["holds"] if h["to"] is None), None)
+    if status == "보류":
+        if open_hold:
+            open_hold["reason"] = reason
+        else:
+            w["holds"].append({"from": day, "to": None, "reason": reason})
+    elif open_hold:
+        open_hold["to"] = day
+    w["status"] = status
+    w["completed"] = day if status == "완료" else None
+    if status == "완료":
+        for item in store.inbox:
+            if item["open"] and item["kind"] == "done" and item["work_id"] == work_id:
+                _close(item, True, day)
+
+
+def add_relation(store, a: str, b: str, rel_type: str, evidence: str = "") -> None:
+    wa, wb = store.work(a), store.work(b)
+    if rel_type not in REL_PAIR:
+        raise ChaseError(f"관계는 {' / '.join(REL_PAIR)} 중 하나여야 합니다: '{rel_type}'")
+    if a == b:
+        raise ChaseError("같은 카드끼리는 관계를 만들 수 없습니다.")
+    evidence = (evidence or "").strip()
+    for work, other, kind in ((wa, b, rel_type), (wb, a, REL_PAIR[rel_type])):
+        if not any(r["id"] == other and r["type"] == kind for r in work["related"]):
+            work["related"].append({"id": other, "type": kind, "evidence": evidence})
+
+
+# ---- 기록 ----
+def log_session(store, session_id: str, summary: str, work_id: str | None = None,
+                date: str | None = None, confirm: bool = False) -> None:
+    s = store.session(session_id)
+    summary = _text(summary, "요약")
+    target = work_id or s.get("work_id")
+    if not target:
+        raise ChaseError(f"'{session_id}' 세션은 아직 카드가 없습니다. 어느 카드에 기록할지 --work 로 알려 주세요.")
+    w = store.work(target)
+    if not confirm:
+        if s.get("confirmed") and s.get("work_id") and s["work_id"] != target:
+            raise ChaseError(f"'{s['title']}' 세션은 사용자가 {s['work_id']} 카드로 확인한 세션입니다. "
+                             "자동 수집은 이 분류를 바꿀 수 없습니다.")
+        if s.get("placement") == "inbox":
+            raise ChaseError(f"'{s['title']}' 세션은 확인 대기 중입니다. inbox-classify로 기록을 더하거나, "
+                             "사용자가 확인한 뒤 resolve 하세요.")
+    day = _day(date) if date else kst_date(s["updated_at"])
+    _attach(store, s, w, _take(store, session_id))
+    _put_session_entry(w, session_id, s["title"], day, summary)
+    if confirm:
+        s["confirmed"] = True
+    if w["status"] == "할 일":
+        w["status"] = "진행 중"
+    mark_collected(store, session_id)
+
+
+def log_manual(store, work_id: str, date: str, summary: str) -> None:
+    w = store.work(work_id)
+    w["log"].append({"date": _day(date), "session_id": None, "session_title": "", "source": "manual",
+                     "summary": _text(summary, "요약")})
+    _sort_log(w)
+
+
+def log_oneoff(store, session_id: str, project: str, summary: str, date: str | None = None) -> None:
+    s = store.session(session_id)
+    key = store.project(project)["key"]
+    summary = _text(summary, "요약")
+    if s.get("placement") == "work":
+        raise ChaseError(f"'{s['title']}' 세션은 이미 {s['work_id']} 카드에 연결돼 있습니다. `log`로 기록하세요.")
+    day = _day(date) if date else kst_date(s["updated_at"])
+    carried = _take(store, session_id)  # 단발·확인 대기에 있던 다른 날 기록
+    rows = {e["date"]: {"project": key, "session_id": session_id, "date": e["date"],
+                        "title": e["session_title"], "summary": e["summary"]} for e in carried}
+    rows[day] = {"project": key, "session_id": session_id, "date": day, "title": s["title"], "summary": summary}
+    store.oneoffs.extend(rows[d] for d in sorted(rows))
+    s.update(placement="oneoff", work_id=None)
+    mark_collected(store, session_id)
+
+
+def promote_oneoffs(store, session_ids: list[str], title: str, project: str) -> str:
+    missing = [sid for sid in session_ids if not any(o["session_id"] == sid for o in store.oneoffs)]
+    if not session_ids or missing:
+        raise ChaseError("단발 기록에 없는 세션입니다: " + (", ".join(missing) or "(세션을 하나 이상 주세요)"))
+    wid = create_work(store, title, project)
+    w = store.works[wid]
+    for sid in session_ids:
+        s = store.session(sid)
+        _attach(store, s, w, _take(store, sid))
+        s["confirmed"] = True
+    w["created"] = w["log"][0]["date"]
+    return wid
+
+
+def move_session(store, session_id: str, work_id: str) -> None:
+    s = store.session(session_id)
+    w = store.work(work_id)
+    _attach(store, s, w, _take(store, session_id))
+    s["confirmed"] = True
+
+
+def merge_works(store, src_id: str, dst_id: str) -> None:
+    src, dst = store.work(src_id), store.work(dst_id)
+    if src_id == dst_id:
+        raise ChaseError("같은 카드끼리는 합칠 수 없습니다.")
+    keys = {(e["session_id"], e["date"]) for e in dst["log"] if e.get("session_id")}
+    dst["log"] += [e for e in src["log"] if not e.get("session_id") or (e["session_id"], e["date"]) not in keys]
+    _sort_log(dst)
+    for work in store.works.values():        # src를 가리키던 관계를 dst로
+        if work is src:
+            continue
+        seen, kept = set(), []
+        for r in work["related"]:
+            rid = dst_id if r["id"] == src_id else r["id"]
+            if rid == work["id"] or (rid, r["type"]) in seen:
+                continue
+            seen.add((rid, r["type"]))
+            kept.append({**r, "id": rid})
+        work["related"] = kept
+    for r in src["related"]:
+        if r["id"] != dst_id and not any(x["id"] == r["id"] and x["type"] == r["type"] for x in dst["related"]):
+            dst["related"].append(dict(r))
+    for field in ("vault_paths", "deliverables"):
+        dst[field] += [v for v in src[field] if v not in dst[field]]
+    dst["todos"] += [t for t in src["todos"] if all(t["text"] != x["text"] for x in dst["todos"])]
+    dst["holds"] = sorted(dst["holds"] + src["holds"], key=lambda h: h["from"])
+    dst["purpose"] = dst["purpose"] or src["purpose"]
+    dst["notes"] = "\n".join(x for x in (dst["notes"], src["notes"]) if x)
+    dst["created"] = min(dst["created"], src["created"])
+    for s in store.sessions.values():
+        if s.get("work_id") == src_id:
+            s["work_id"] = dst_id
+    for item in store.inbox:
+        if not item["open"]:
+            continue
+        if item["kind"] == "done" and item["work_id"] == src_id:
+            _close(item, False)
+        elif item["kind"] == "classify" and item.get("guess") == src_id:
+            item["guess"] = dst_id
+        elif item["kind"] == "relation" and src_id in (item["a"], item["b"]):
+            item["a"], item["b"] = (dst_id if x == src_id else x for x in (item["a"], item["b"]))
+            if item["a"] == item["b"]:
+                _close(item, False)
+    del store.works[src_id]
+
+
+# ---- 확인 대기 ----
+def inbox_classify(store, session_id: str, guess: str, reason: str, summary: str, date: str | None = None) -> str:
+    s = store.session(session_id)
+    summary = _text(summary, "요약")
+    if s.get("placement") == "work":
+        raise ChaseError(f"'{s['title']}' 세션은 이미 {s['work_id']} 카드에 연결돼 있습니다. `log`로 기록하세요.")
+    day = _day(date) if date else kst_date(s["updated_at"])
+    item = _open_item(store, "classify", session_id=session_id)
+    entries = {e["date"]: e["summary"] for e in (item["entries"] if item else [])}
+    if s.get("placement") == "oneoff":
+        entries.update({e["date"]: e["summary"] for e in _take(store, session_id)})
+    entries[day] = summary
+    if item is None:
+        item = {"id": store.next_id("i"), "kind": "classify", "open": True, "session_id": session_id}
+        store.inbox.append(item)
+    item.update(guess=(guess or "").strip(), reason=(reason or "").strip(),
+                entries=[{"date": d, "summary": entries[d]} for d in sorted(entries)])
+    s.update(placement="inbox", work_id=None)
+    mark_collected(store, session_id)
+    return item["id"]
+
+
+def inbox_relation(store, a: str, b: str, rel_type: str, evidence: str) -> str:
+    store.work(a), store.work(b)
+    if rel_type not in REL_PAIR:
+        raise ChaseError(f"관계는 {' / '.join(REL_PAIR)} 중 하나여야 합니다: '{rel_type}'")
+    if a == b:
+        raise ChaseError("같은 카드끼리는 관계를 만들 수 없습니다.")
+    same = {(a, b, rel_type), (b, a, REL_PAIR[rel_type])}
+    for item in store.inbox:   # 이미 물어본 관계(답이 끝난 것 포함)는 다시 올리지 않는다
+        if item["kind"] == "relation" and (item["a"], item["b"], item["type"]) in same:
+            return item["id"]
+    item = {"id": store.next_id("i"), "kind": "relation", "open": True, "a": a, "b": b,
+            "type": rel_type, "evidence": (evidence or "").strip()}
+    store.inbox.append(item)
+    return item["id"]
+
+
+def inbox_done(store, work_id: str) -> str:
+    w = store.work(work_id)
+    if w["status"] == "완료":
+        raise ChaseError(f"{work_id} 카드는 이미 완료 상태입니다.")
+    item = _open_item(store, "done", work_id=work_id)
+    if item:
+        return item["id"]
+    last = w["log"][-1]["date"] if w["log"] else w["created"]
+    for old in reversed(store.inbox):   # "아직 안 끝났다"고 답한 뒤 새 작업이 없으면 다시 묻지 않는다
+        if old["kind"] == "done" and old["work_id"] == work_id and old.get("accepted") is False \
+                and last <= old.get("resolved", ""):
+            return old["id"]
+    item = {"id": store.next_id("i"), "kind": "done", "open": True, "work_id": work_id}
+    store.inbox.append(item)
+    return item["id"]
+
+
+def resolve(store, item_id: str, accept: bool, work_id: str | None = None, today: str | None = None) -> None:
+    item = next((x for x in store.inbox if x["id"] == item_id), None)
+    if item is None or not item["open"]:
+        open_ids = ", ".join(x["id"] for x in store.inbox if x["open"]) or "(없음)"
+        state = "이미 처리된 항목입니다" if item else "확인 대기에 없는 항목입니다"
+        raise ChaseError(f"'{item_id}': {state}. 열려 있는 항목: {open_ids}")
+    today = _day(today) if today else today_kst()
+    if item["kind"] == "classify":
+        s = store.session(item["session_id"])
+        if accept:
+            if not work_id:
+                raise ChaseError("어느 카드에 넣을지 --work 로 알려 주세요.")
+            w = store.work(work_id)
+            _attach(store, s, w, _take(store, s["id"]))   # _take가 이 항목을 닫는다
+            s["confirmed"] = True
+            if w["status"] == "할 일":
+                w["status"] = "진행 중"
+        else:
+            s.update(placement="ignored", work_id=None)
+    elif item["kind"] == "relation" and accept:
+        add_relation(store, item["a"], item["b"], item["type"], item.get("evidence", ""))
+    elif item["kind"] == "done" and accept:
+        set_status(store, item["work_id"], "완료", today)
+    _close(item, accept, today)
