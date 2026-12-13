@@ -55,7 +55,7 @@ def test_done_candidates_manual_last_entry_counts(seeded_store_with_two_stalled_
     s = seeded_store_with_two_stalled_works
     log_manual(s, "w0002", "2026-11-25", "전화로 마무리")
     assert done_candidates(s, "2026-12-13") == ["w0001", "w0002"]
-    assert done_candidates(s, "2026-12-01") == ["w0001"]      # w0002는 아직 14일이 안 됨
+    assert done_candidates(s, "2026-12-08") == ["w0001"]      # w0002는 아직 13일째
 
 
 def test_done_candidates_skip_cards_without_any_record(seeded):
