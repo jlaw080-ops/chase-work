@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from .store import ChaseError
+from .timeutil import parse_iso
 
 TOOL_SUFFIX = "claude-code-remote__list_sessions"
 _SAVED = re.compile(r"Output has been saved to (\S+?)\.?(?:\s|$)")
@@ -39,17 +40,29 @@ def _parse_page(text: str) -> list[dict]:
     return [x for x in data if isinstance(x, dict) and x.get("id")]
 
 
-def extract_session_pages(transcript: Path) -> tuple[list[dict], list[str]]:
-    """(원본 세션 dict들, 읽지 못한 결과에 대한 설명)."""
+def extract_session_pages(transcript: Path, since: str | None = None) -> tuple[list[dict], list[str]]:
+    """(원본 세션 dict들, 읽지 못한 결과에 대한 설명).
+
+    since(UTC ISO 시각)를 주면 그보다 먼저 받은 결과는 건너뛴다. 매일 같은 세션에서 수집하면
+    대화 기록에 지난 날의 목록도 남아 있기 때문이다. 시각이 안 적힌 줄은 건너뛰지 않는다.
+    """
+    cutoff = parse_iso(since) if since else None
     calls: set[str] = set()
     raws: list[dict] = []
     problems: list[str] = []
     with Path(transcript).open(encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
-                msg = json.loads(line).get("message") or {}
+                row = json.loads(line)
+                msg = row.get("message") or {}
             except (json.JSONDecodeError, AttributeError):
                 continue
+            too_old = False
+            if cutoff and row.get("timestamp"):
+                try:
+                    too_old = parse_iso(row["timestamp"]) < cutoff
+                except (ValueError, TypeError, AttributeError):
+                    too_old = False
             content = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(content, list):
                 continue
@@ -58,7 +71,7 @@ def extract_session_pages(transcript: Path) -> tuple[list[dict], list[str]]:
                     continue
                 if block.get("type") == "tool_use" and str(block.get("name", "")).endswith(TOOL_SUFFIX):
                     calls.add(block.get("id"))
-                elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
+                elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls and not too_old:
                     text = _result_text(block.get("content"))
                     saved = _SAVED.search(text) if '{"ccr"' not in text else None
                     try:

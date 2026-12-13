@@ -1,3 +1,6 @@
 __pycache__/
 .pytest_cache/
 .superpowers/
+data/runs/_current.json
+data/runs/_vault.json
+*.tmp

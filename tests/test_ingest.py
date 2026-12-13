@@ -73,3 +73,11 @@ def test_find_transcript_picks_newest(tmp_path):
 def test_find_transcript_missing(tmp_path):
     with pytest.raises(ChaseError):
         find_transcript(tmp_path)
+
+
+def test_extract_skips_pages_older_than_since(tmp_path):
+    t = write_transcript(tmp_path / "t.jsonl", [[raw_session(id="session_OLD")], [raw_session(id="session_NEW")]],
+                         timestamps=["2026-12-12T18:00:00.000Z", "2026-12-13T18:00:00.000Z"])
+    raws, problems = extract_session_pages(t, since="2026-12-13T12:00:00Z")
+    assert [r["id"] for r in raws] == ["session_NEW"] and problems == []
+    assert len(extract_session_pages(t)[0]) == 2

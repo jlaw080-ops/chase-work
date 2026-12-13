@@ -52,7 +52,8 @@ def _result_text(page: list) -> str:
             '</other-session nonce="abc123">')
 
 
-def write_transcript(path, pages, tool="mcp__claude-code-remote__list_sessions", saved_to=None) -> Path:
+def write_transcript(path, pages, tool="mcp__claude-code-remote__list_sessions", saved_to=None,
+                     timestamps=None) -> Path:
     """페이지마다 도구 호출 줄과 결과 줄을 가진 대화 기록 파일을 만든다.
 
     saved_to가 주어지면 결과 본문을 그 파일에 쓰고, 대화 기록에는 "저장됨" 안내문만 남긴다.
@@ -72,8 +73,11 @@ def write_transcript(path, pages, tool="mcp__claude-code-remote__list_sessions",
             content = text  # 실제 기록에서도 이 경우는 문자열이다
         else:
             content = [{"type": "text", "text": text}]
-        lines.append({"type": "user", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": tid, "content": content}]}})
+        result = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tid, "content": content}]}}
+        if timestamps:
+            result["timestamp"] = timestamps[n]
+        lines.append(result)
     path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
     return path
 
@@ -132,3 +136,10 @@ def rendered_store(seeded):
     ledger.log_oneoff(s, "session_E", "ALPHA", "단가표 확인")
     ledger.inbox_done(s, w2)
     return s
+
+
+def snapshot(root) -> dict:
+    """data/ 아래 모든 파일의 경로→내용 (실행 기록 runs/ 는 뺀다)."""
+    data = Path(root) / "data"
+    return {str(f.relative_to(data)): f.read_text(encoding="utf-8")
+            for f in sorted(data.rglob("*")) if f.is_file() and "runs" not in f.relative_to(data).parts}

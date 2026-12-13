@@ -287,3 +287,31 @@ def pending_md(store) -> str:
     out += [f"- {w['id']} · {w['project']} · {_one(w['title'])} · {w['status']} · "
             f"마지막 {timeline.last_activity(w) or '기록 없음'}" for w in works] or ["- 없음"]
     return "\n".join(out) + "\n"
+
+
+# ---- 확인 대기 ----
+def inbox_md(store, today: str) -> str:
+    items = [x for x in store.inbox if x["open"]]
+    out = [f"# 확인 대기 {len(items)}건", ""]
+    if not items:
+        out.append("확인할 것이 없습니다.")
+    for x in items:
+        if x["kind"] == "classify":
+            s = store.sessions.get(x["session_id"], {})
+            guess = x.get("guess", "")
+            out += [f"## {x['id']} · 분류 확인",
+                    f"- 세션: 「{_one(s.get('title'))}」 {s.get('device', '')} · {SESSION_URL}{x['session_id']}",
+                    f"- 추측: {_work_ref(store, guess) if guess in store.works else (_one(guess) or '없음')}",
+                    f"- 망설인 이유: {_one(x.get('reason')) or '-'}"]
+            out += [f"- {e['date']} {_one(e['summary'])}" for e in x["entries"]]
+        elif x["kind"] == "relation":
+            why = f" — 근거: {_one(x['evidence'])}" if x.get("evidence") else ""
+            out += [f"## {x['id']} · 관계 제안",
+                    f"- {_work_ref(store, x['a'])} 의 {x['type']} → {_work_ref(store, x['b'])}{why}"]
+        else:
+            w = store.works.get(x["work_id"])
+            last = (timeline.last_activity(w) or w["created"]) if w else None
+            ago = f" · 마지막 작업 {last} ({days_between(last, today)}일 전)" if last else ""
+            out += [f"## {x['id']} · 완료로 보임", f"- {_work_ref(store, x['work_id'])}{ago}"]
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"

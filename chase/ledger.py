@@ -80,6 +80,19 @@ def _attach(store, session: dict, work: dict, entries: list[dict]) -> None:
     session.update(placement="work", work_id=work["id"])
 
 
+# ---- 프로젝트 ----
+def add_project(store, key: str, name: str, aliases=(), vault_paths=(), hidden: bool = False) -> None:
+    key, name = _text(key, "프로젝트 이름(key)"), _text(name, "프로젝트 설명 이름")
+    aliases = [a.strip() for a in aliases if a and a.strip()]
+    taken = {n.casefold() for p in store.projects for n in (p["key"], p.get("name", ""), *p.get("aliases", [])) if n}
+    clash = [n for n in (key, name, *aliases) if n.casefold() in taken]
+    if clash:
+        raise ChaseError(f"이미 쓰이고 있는 프로젝트 이름입니다: {', '.join(clash)}")
+    store.projects.append({"key": key, "name": name, "aliases": aliases,
+                           "vault_paths": [v.strip().rstrip("/") for v in vault_paths if v and v.strip()],
+                           "hidden": bool(hidden)})
+
+
 # ---- 카드 ----
 def create_work(store, title: str, project: str, status: str = "진행 중", today: str | None = None) -> str:
     title = _text(title, "업무 제목")
